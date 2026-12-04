@@ -23,11 +23,60 @@ jobs:
           git fetch origin
           base=$(git rev-parse HEAD)
           mapfile -t pkgs < <(grep -vE '^[[:space:]]*(#|$)' allowlist.txt)
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+
+          # Keeper's checksum file and the Android Studio download page only
+          # attest the latest build. A one-package PR then fails the gate
+          # until every such package is updated in the same tree.
+          base_ok=0
+          if bash scripts/verify-pkgbuild.sh; then
+            base_ok=1
+          else
+            echo "main does not pass the PKGBUILD gate; bumps will share one pull request" >&2
+          fi
+
+          upd_names=()
+          upd_vers=()
+          failed=0
+
+          open_pr() {
+            local branch=$1 title=$2 body=$3 existing
+            if ! existing=$(gh pr list --head "$branch" --base main --state open --json number --jq 'length'); then
+              echo "could not list pull requests for $branch" >&2
+              return 1
+            fi
+            if [[ "$existing" != "0" ]]; then
+              echo "$branch already has an open PR"
+              return 0
+            fi
+            gh pr create --base main --head "$branch" --title "$title" --body "$body"
+          }
+
+          push_branch() {
+            local branch=$1 msg=$2
+            shift 2
+            if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+              git fetch origin "refs/heads/${branch}:refs/remotes/origin/${branch}" || return 1
+              if ! git diff --quiet "origin/${branch}" -- "$@"; then
+                echo "$branch is on origin but its PKGBUILD does not match the vendor checksums" >&2
+                return 1
+              fi
+              echo "$branch already on origin"
+              return 0
+            fi
+            git checkout -b "$branch" || return 1
+            git add -- "$@" || return 1
+            git commit -m "$msg" || return 1
+            git push -u origin "$branch"
+          }
+
           for name in "${pkgs[@]}"; do
             git checkout -f "$base"
             git clean -fd -- packages
             if ! bash scripts/propose-update.sh "$name"; then
               echo "propose-update.sh failed for $name" >&2
+              failed=1
               continue
             fi
             if git diff --quiet -- "packages/$name/PKGBUILD"; then
@@ -35,16 +84,64 @@ jobs:
               continue
             fi
             ver=$(awk -F= '/^pkgver=/ {gsub(/["'\''()]/,"",$2); print $2; exit}' "packages/$name/PKGBUILD")
-            branch="bump-$name-$ver"
-            if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
-              echo "$branch already on origin"
+            cp "packages/$name/PKGBUILD" "$work/$name.PKGBUILD"
+            upd_names+=("$name")
+            upd_vers+=("$ver")
+            if [[ "$base_ok" -ne 1 ]]; then
               continue
             fi
-            git checkout -b "$branch"
-            git add "packages/$name/PKGBUILD"
-            git commit -m "chore($name): $ver from vendor checksums"
-            git push -u origin "$branch"
+            branch="bump-$name-$ver"
             sums=$(awk -F= '/^sums_url=/ {sub(/^[^=]+=/,""); print; exit}' "packages/$name/upstream")
-            gh pr create --title "chore($name): $ver" \
-              --body "Hash taken from ${sums}"$'\n\n'"Human must merge. Bot cannot add packages or edit allowlist.txt."
+            if ! push_branch "$branch" "chore($name): $ver from vendor checksums" "packages/$name/PKGBUILD"; then
+              failed=1
+              continue
+            fi
+            if ! open_pr "$branch" "chore($name): $ver" "$(printf '%s\n\n%s\n' "Hash taken from ${sums}" "Human must merge. Bot cannot add packages or edit allowlist.txt.")"; then
+              echo "could not open a PR for $branch" >&2
+              failed=1
+            fi
           done
+
+          if [[ "$base_ok" -ne 1 && ${#upd_names[@]} -eq 0 ]]; then
+            echo "main fails the PKGBUILD gate and no package has a vendor bump" >&2
+            exit 1
+          fi
+
+          if [[ "$base_ok" -ne 1 && ${#upd_names[@]} -gt 0 ]]; then
+            git checkout -f "$base"
+            git clean -fd -- packages
+            paths=()
+            bits=()
+            lines=()
+            for i in "${!upd_names[@]}"; do
+              name=${upd_names[$i]}
+              ver=${upd_vers[$i]}
+              cp "$work/$name.PKGBUILD" "packages/$name/PKGBUILD"
+              paths+=("packages/$name/PKGBUILD")
+              bits+=("${name}-${ver}")
+              sums=$(awk -F= '/^sums_url=/ {sub(/^[^=]+=/,""); print; exit}' "packages/$name/upstream")
+              lines+=("- ${name} ${ver} (${sums})")
+            done
+            if ! bash scripts/verify-pkgbuild.sh; then
+              echo "bundled vendor bumps still fail the PKGBUILD gate" >&2
+              exit 1
+            fi
+            branch="bump-gate_$(printf '%s\n' "${bits[@]}" | sort | paste -sd_ -)"
+            msg=$(printf '%s\n\n%s\n' "chore: vendor bumps that must land together" "$(printf '%s\n' "${lines[@]}")")
+            if ! push_branch "$branch" "$msg" "${paths[@]}"; then
+              failed=1
+            else
+              body=$(printf '%s\n\n%s\n\n%s\n' \
+                "Main failed the PKGBUILD gate, so these bumps are one pull request. A pull request that updates only one of them still fails that gate." \
+                "$(printf '%s\n' "${lines[@]}")" \
+                "Human must merge. Bot cannot add packages or edit allowlist.txt.")
+              if ! open_pr "$branch" "chore: vendor bumps required for the PKGBUILD gate" "$body"; then
+                echo "could not open a PR for $branch" >&2
+                failed=1
+              fi
+            fi
+          fi
+
+          git checkout -f "$base"
+          git clean -fd -- packages
+          exit "$failed"
