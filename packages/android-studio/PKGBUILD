@@ -6,8 +6,8 @@
 # Bump pkgver, _archive, and sha256sums via scripts/propose-update.sh android-studio.
 
 pkgname=android-studio
-pkgver=2026.2.2.11
-_archive=android-studio-rabbit2-patch3-linux.tar.gz
+pkgver=2026.2.3.6
+_archive=android-studio-rabbit3-linux.tar.gz
 pkgrel=1
 pkgdesc='The official Android IDE (stable channel).'
 arch=('x86_64')
@@ -22,7 +22,7 @@ optdepends=('gtk2: GTK+ look and feel'
             'ncurses5-compat-libs: native debugger support'
             'vulkan-icd-loader: Vulkan acceleration for Gemini local models')
 source=("https://edgedl.me.gvt1.com/android/studio/ide-zips/${pkgver}/${_archive}")
-sha256sums=('1c7ccf6dbb0ac6376e3b15e536096f1878621b4b5586d81e22510cd835f1438d')
+sha256sums=('bf835cefceb7caaa38666d89b67b6b2502cd75e33f0d7e1c39a33b5f349f0889')
 options=('!strip' '!debug')
 
 package() {
